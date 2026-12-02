@@ -10,7 +10,7 @@ jobs:
   build-kernel:
     name: Build Kernel
     # native arm64 build: build.sh uses the Docker host arch
-    runs-on: spr-nixos-arm64
+    runs-on: [self-hosted, Linux, ARM64]
     permissions:
       contents: write
       packages: write
