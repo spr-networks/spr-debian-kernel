@@ -1,6 +1,6 @@
 # spr-debian-kernel
 
-Raspberry Pi kernel builder for Raspbian Trixie (rpi-6.18.y, 6.18.60).
+Raspberry Pi kernel builder for Raspbian Trixie (rpi-6.18.y, 6.18.66).
 
 Cross-compiles the full kernel with the following enabled on top of `bcm2712_defconfig`:
 - ath12k (Qualcomm WiFi 7 / WiFi 6E)
@@ -23,7 +23,7 @@ Source is cloned into a Docker volume, not the working tree — 12 netfilter
 sources differ only in case (`xt_DSCP.c` vs `xt_dscp.c`) and a case-insensitive
 host filesystem like macOS APFS clobbers them. Builds for the host arch by
 default; override with `PLATFORM=linux/amd64 ./build.sh`. The source is pinned
-to Raspberry Pi commit `a4985478de14b3a83c8e04fed68377c1bdae735d` so a
+to Raspberry Pi commit `6cdfebf898a15e104d702ee769bb1bdde402a6a4` so a
 release tag always builds the same kernel version.
 
 ## CI build
@@ -31,8 +31,8 @@ release tag always builds the same kernel version.
 Push a tag to trigger the GitHub Actions workflow:
 
 ```bash
-git tag v6.18.60-7
-git push origin v6.18.60-7
+git tag v6.18.66
+git push origin v6.18.66
 ```
 
 ```
@@ -51,8 +51,8 @@ prerelease and stored in `output/pi4/` for local builds.
 
 ## Install on Pi 5
 
-Starting with `v6.18.60-6`, builds use `6.18.60-spr-rpi-2712` for Pi 5 / CM5 and
-`6.18.60-spr-rpi-v8` for Pi 4. The `-rpi-2712` and `-rpi-v8` suffixes let
+Starting with `v6.18.60-6`, builds use the `-spr-rpi-2712` suffix for Pi 5 / CM5 and
+`-spr-rpi-v8` for Pi 4. The `-rpi-2712` and `-rpi-v8` suffixes let
 Raspberry Pi OS's existing `raspi-firmware` hooks copy the kernel, initramfs,
 device trees, and overlays to `/boot/firmware`; no SPR boot hooks are added.
 This requires `raspi-firmware` and `initramfs-tools`, a mounted firmware
@@ -64,8 +64,8 @@ rebooting:
 
 ```bash
 sudo dpkg -i linux-image-*.deb linux-headers-*.deb
-cmp /boot/vmlinuz-6.18.60-spr-rpi-2712 /boot/firmware/kernel_2712.img
-cmp /boot/initrd.img-6.18.60-spr-rpi-2712 /boot/firmware/initramfs_2712
+cmp /boot/vmlinuz-6.18.66-spr-rpi-2712 /boot/firmware/kernel_2712.img
+cmp /boot/initrd.img-6.18.66-spr-rpi-2712 /boot/firmware/initramfs_2712
 sudo reboot
 ```
 
