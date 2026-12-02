@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -e
 
 KERNEL_REF="${KERNEL_REF:-6cdfebf898a15e104d702ee769bb1bdde402a6a4}"
