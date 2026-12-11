@@ -1,0 +1,265 @@
+Subject: [PATCH] iommu/bcm2712: report DMA faults and expose status in debugfs
+
+To show that confinement works, we need to see the IOMMU reject an
+access. The hardware latches sticky flags for accesses to unmapped or
+read-only pages and for accesses beyond the aperture, and has interrupt
+enables for them, but no interrupt is described in DT. Poll the flags
+(bcm2712_iommu.fault_poll_ms, default 1000, 0 disables), log faults
+with the raw VIO_ADDR, and clear them. The flags are cleared by writing
+them back as ones, as hw_init() already does.
+
+Add /sys/kernel/debug/bcm2712-iommu/<iommu>/status, which shows the
+aperture, whether anything passes through, the live domain type and
+mapped page count, the TLB hit/miss/stall counters, and the fault
+history. With the HEVC decoder and PISP-BE idle, TLB counters rising on
+IOMMU2 under PCIe load show that the root complex's traffic is
+translated.
+---
+ drivers/iommu/bcm2712-iommu.c | 144 +++++++++++++++++++++++++++++++++-
+ drivers/iommu/bcm2712-iommu.h |   6 ++
+ 2 files changed, 148 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/iommu/bcm2712-iommu.c b/drivers/iommu/bcm2712-iommu.c
+index a44b594..0b67fa8 100644
+--- a/drivers/iommu/bcm2712-iommu.c
++++ b/drivers/iommu/bcm2712-iommu.c
+@@ -8,6 +8,7 @@
+ #include "bcm2712-iommu.h"
+ #include "iommu-pages.h"
+ 
++#include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/err.h>
+ #include <linux/iommu.h>
+@@ -18,6 +19,7 @@
+ #include <linux/pci.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
++#include <linux/seq_file.h>
+ #include <linux/spinlock.h>
+ 
+ #define MMU_WR(off, val)   writel(val, mmu->reg_base + (off))
+@@ -48,6 +50,11 @@
+ #define MMMU_CTRL_ENABLE                       BIT(0)
+ 
+ /* Normal running state: translate, abort (and redirect) bad accesses */
++/* Sticky fault flags, cleared by writing them back as ones */
++#define MMMU_CTRL_FAULTS (MMMU_CTRL_CAP_EXCEEDED | \
++			  MMMU_CTRL_PT_INVALID   | \
++			  MMMU_CTRL_WRITE_VIOLATION)
++
+ #define MMMU_CTRL_RUN (MMMU_CTRL_CAP_EXCEEDED_ABORT_EN    | \
+ 		       MMMU_CTRL_PT_INVALID_ABORT_EN      | \
+ 		       MMMU_CTRL_PT_INVALID_EN            | \
+@@ -136,6 +143,10 @@ module_param(allow_noncoherent_vfio, bool, 0444);
+ MODULE_PARM_DESC(allow_noncoherent_vfio,
+ 		 "Claim IOMMU_CAP_CACHE_COHERENCY so that VFIO/iommufd accept devices behind a fully translating IOMMU. DMA stays non-coherent with CPU caches: the VFIO user must deal with that.");
+ 
++static unsigned int fault_poll_ms = 1000;
++module_param(fault_poll_ms, uint, 0444);
++MODULE_PARM_DESC(fault_poll_ms, "Interval for polling and logging DMA faults, in ms (0: never)");
++
+ static bool pcie_any_stepping;
+ module_param(pcie_any_stepping, bool, 0444);
+ MODULE_PARM_DESC(pcie_any_stepping,
+@@ -844,6 +855,125 @@ static bool bcm2712_iommu_capable(struct device *dev, enum iommu_cap cap)
+ 	}
+ }
+ 
++/*
++ * The IOMMUs have fault interrupt enables, but no interrupt is described in
++ * DT, so poll the sticky flags instead. A fault means a master behind this
++ * IOMMU used an IOVA that was unmapped, read-only or beyond the aperture;
++ * the hardware aborted the access (reads are served from the default page).
++ * VIO_ADDR is reported raw: its encoding is undocumented.
++ */
++static void bcm2712_iommu_check_faults(struct bcm2712_iommu *mmu)
++{
++	unsigned long flags;
++	u32 ctrl, vio = 0;
++
++	spin_lock_irqsave(&mmu->hw_lock, flags);
++	ctrl = MMU_RD(MMMU_CTRL_OFFSET);
++	/* Leave a disabled (suspended or removed) IOMMU alone */
++	if (!(ctrl & MMMU_CTRL_ENABLE))
++		ctrl = 0;
++	if (ctrl & MMMU_CTRL_FAULTS) {
++		vio = MMU_RD(MMMU_VIO_ADDR_OFFSET);
++		MMU_WR(MMMU_CTRL_OFFSET, MMMU_CTRL_RUN | (ctrl & MMMU_CTRL_FAULTS));
++		mmu->faults++;
++		mmu->last_fault_ctrl = ctrl;
++		mmu->last_vio_addr = vio;
++	}
++	spin_unlock_irqrestore(&mmu->hw_lock, flags);
++
++	if (ctrl & MMMU_CTRL_FAULTS)
++		dev_err_ratelimited(mmu->dev, "DMA fault:%s%s%s VIO_ADDR=0x%08x\n",
++				    (ctrl & MMMU_CTRL_PT_INVALID) ? " unmapped" : "",
++				    (ctrl & MMMU_CTRL_WRITE_VIOLATION) ? " read-only" : "",
++				    (ctrl & MMMU_CTRL_CAP_EXCEEDED) ? " beyond-aperture" : "",
++				    vio);
++}
++
++static void bcm2712_iommu_fault_work(struct work_struct *work)
++{
++	struct bcm2712_iommu *mmu =
++		container_of(to_delayed_work(work), struct bcm2712_iommu, fault_work);
++
++	bcm2712_iommu_check_faults(mmu);
++	queue_delayed_work(system_power_efficient_wq, &mmu->fault_work,
++			   msecs_to_jiffies(fault_poll_ms));
++}
++
++static void bcm2712_iommu_start_fault_poll(struct bcm2712_iommu *mmu)
++{
++	if (fault_poll_ms)
++		queue_delayed_work(system_power_efficient_wq, &mmu->fault_work,
++				   msecs_to_jiffies(fault_poll_ms));
++}
++
++static const char *bcm2712_iommu_domain_type(struct bcm2712_iommu_domain *dom)
++{
++	if (!dom)
++		return "blocked";
++	switch (dom->base.type) {
++	case IOMMU_DOMAIN_DMA:
++		return "dma";
++	case IOMMU_DOMAIN_DMA_FQ:
++		return "dma-fq";
++	case IOMMU_DOMAIN_UNMANAGED:
++		return "unmanaged";
++	default:
++		return "other";
++	}
++}
++
++static int bcm2712_iommu_status_show(struct seq_file *s, void *data)
++{
++	struct bcm2712_iommu *mmu = s->private;
++	u32 ctrl, pt_base, hit, miss, stall, last_ctrl, last_vio;
++	unsigned int mapped = 0;
++	unsigned long flags, faults;
++	const char *type;
++
++	bcm2712_iommu_check_faults(mmu);
++
++	spin_lock_irqsave(&mmu->hw_lock, flags);
++	ctrl = MMU_RD(MMMU_CTRL_OFFSET);
++	pt_base = MMU_RD(MMMU_PT_PA_BASE_OFFSET);
++	hit = MMU_RD(MMMU_HIT_OFFSET);
++	miss = MMU_RD(MMMU_MISS_OFFSET);
++	stall = MMU_RD(MMMU_STALL_OFFSET);
++	type = bcm2712_iommu_domain_type(mmu->domain);
++	if (mmu->domain)
++		mapped = READ_ONCE(mmu->domain->nmapped_pages);
++	faults = mmu->faults;
++	last_ctrl = mmu->last_fault_ctrl;
++	last_vio = mmu->last_vio_addr;
++	spin_unlock_irqrestore(&mmu->hw_lock, flags);
++
++	seq_printf(s, "aperture:     0x%llx..0x%llx (DMA offset 0x%llx)\n",
++		   (unsigned long long)mmu->aperture_base,
++		   (unsigned long long)mmu->aperture_end,
++		   (unsigned long long)mmu->dma_iova_offset);
++	seq_printf(s, "pass-through: %s\n",
++		   bcm2712_iommu_has_bypass(mmu) ? "below aperture" : "none");
++	seq_printf(s, "domain:       %s, %u IOMMU pages mapped\n", type, mapped);
++	seq_printf(s, "ctrl:         0x%08x%s\n", ctrl,
++		   (ctrl & MMMU_CTRL_ENABLE) ? "" : " (disabled: transparent)");
++	seq_printf(s, "pt_pa_base:   0x%08x\n", pt_base);
++	seq_printf(s, "tlb:          %u hits, %u misses, %u stalls\n", hit, miss, stall);
++	seq_printf(s, "faults:       %lu (last ctrl 0x%08x, vio_addr 0x%08x)\n",
++		   faults, last_ctrl, last_vio);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(bcm2712_iommu_status);
++
++static struct dentry *bcm2712_iommu_debugfs_root;
++
++static void bcm2712_iommu_debugfs_init(struct bcm2712_iommu *mmu)
++{
++	if (!bcm2712_iommu_debugfs_root)
++		bcm2712_iommu_debugfs_root = debugfs_create_dir("bcm2712-iommu", NULL);
++	mmu->debugfs = debugfs_create_dir(mmu->name, bcm2712_iommu_debugfs_root);
++	debugfs_create_file("status", 0400, mmu->debugfs, mmu,
++			    &bcm2712_iommu_status_fops);
++}
++
+ static const struct iommu_ops bcm2712_iommu_ops = {
+ 	.capable        = bcm2712_iommu_capable,
+ 	.blocked_domain = &bcm2712_iommu_blocked_domain,
+@@ -887,6 +1017,7 @@ static int bcm2712_iommu_probe(struct platform_device *pdev)
+ 	mmu->cache = cache;
+ 	platform_set_drvdata(pdev, mmu);
+ 	spin_lock_init(&mmu->hw_lock);
++	INIT_DELAYED_WORK(&mmu->fault_work, bcm2712_iommu_fault_work);
+ 
+ 	/*
+ 	 * Configurable properties. The IOVA base address may be any
+@@ -961,8 +1092,11 @@ static int bcm2712_iommu_probe(struct platform_device *pdev)
+ 		goto done_err;
+ 
+ 	ret = iommu_device_register(&mmu->iommu, &bcm2712_iommu_ops, &pdev->dev);
+-	if (!ret)
++	if (!ret) {
++		bcm2712_iommu_debugfs_init(mmu);
++		bcm2712_iommu_start_fault_poll(mmu);
+ 		return 0;
++	}
+ 
+ done_err:
+ 	dev_info(&pdev->dev, "%s: Failure %d\n", __func__, ret);
+@@ -976,6 +1110,8 @@ static void bcm2712_iommu_remove(struct platform_device *pdev)
+ {
+ 	struct bcm2712_iommu *mmu = platform_get_drvdata(pdev);
+ 
++	cancel_delayed_work_sync(&mmu->fault_work);
++	debugfs_remove_recursive(mmu->debugfs);
+ 	bcm2712_iommu_free_page(mmu, mmu->blank_table);
+ 	bcm2712_iommu_free_page(mmu, mmu->default_page);
+ 
+@@ -987,6 +1123,8 @@ static int bcm2712_iommu_suspend(struct device *dev)
+ {
+ 	struct bcm2712_iommu *mmu = dev_get_drvdata(dev);
+ 
++	cancel_delayed_work_sync(&mmu->fault_work);
++	bcm2712_iommu_check_faults(mmu);
+ 	MMU_WR(MMMU_CTRL_OFFSET, 0); /* disable the MMU */
+ 
+ 	return 0;
+@@ -995,8 +1133,10 @@ static int bcm2712_iommu_suspend(struct device *dev)
+ static int bcm2712_iommu_resume(struct device *dev)
+ {
+ 	struct bcm2712_iommu *mmu = dev_get_drvdata(dev);
++	int ret = bcm2712_iommu_hw_init(mmu);
+ 
+-	return bcm2712_iommu_hw_init(mmu);
++	bcm2712_iommu_start_fault_poll(mmu);
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops bcm2712_iommu_pm_ops = {
+diff --git a/drivers/iommu/bcm2712-iommu.h b/drivers/iommu/bcm2712-iommu.h
+index f92a173..87c9c6c 100644
+--- a/drivers/iommu/bcm2712-iommu.h
++++ b/drivers/iommu/bcm2712-iommu.h
+@@ -10,6 +10,7 @@
+ 
+ #include <linux/iommu.h>
+ #include <linux/scatterlist.h>
++#include <linux/workqueue.h>
+ 
+ struct bcm2712_iommu_cache {
+ 	struct device *dev;
+@@ -40,6 +41,11 @@ struct bcm2712_iommu {
+ 	void __iomem *reg_base;
+ 	u32 bigpage_mask;
+ 	u32 superpage_mask;
++	struct delayed_work fault_work; /* Polls the sticky fault flags */
++	struct dentry *debugfs;
++	unsigned long faults;
++	u32 last_fault_ctrl;
++	u32 last_vio_addr;
+ };
+ 
+ struct bcm2712_iommu_domain {

@@ -1,0 +1,102 @@
+Subject: [PATCH] overlays: add pcie1-dma-pool-pi5
+
+Confine DMA from the external PCIe x1 port to a 256MB restricted DMA
+pool at 0x40000000, for BCM2712 boards where no IOMMU sits in that
+port's DMA path (tested on a CM5 D0: IOMMUs 1-6 do not see it).
+
+- reserved-memory: a restricted-dma-pool node. Linux allocates coherent
+  buffers for every device below the port from it and bounces streaming
+  DMA through it (swiotlb), so drivers need no changes.
+- pciex1: the only inbound window is the pool, 1:1, so the root complex
+  drops device DMA to any other address; BCM2712 suppresses the error
+  replies, so dropped writes vanish and reads return all-ones. MSIs use
+  the RC's internal decoder, as in pcie-32bit-dma-pi5, so no window is
+  opened for MIP1.
+
+Needs CONFIG_DMA_RESTRICTED_POOL=y. This is not an IOMMU: all devices on
+the port share the pool, and peer-to-peer traffic below the port is not
+filtered.
+---
+diff --git a/arch/arm/boot/dts/overlays/Makefile b/arch/arm/boot/dts/overlays/Makefile
+index 06cc2c3b7..269a05ac0 100644
+--- a/arch/arm/boot/dts/overlays/Makefile
++++ b/arch/arm/boot/dts/overlays/Makefile
+@@ -216,6 +216,7 @@ dtbo-$(CONFIG_ARCH_BCM2835) += \
+ 	pcf857x.dtbo \
+ 	pcie-32bit-dma.dtbo \
+ 	pcie-32bit-dma-pi5.dtbo \
++	pcie1-dma-pool-pi5.dtbo \
+ 	pcie1-iommu-pi5.dtbo \
+ 	pciex1-compat-pi5.dtbo \
+ 	pibell.dtbo \
+diff --git a/arch/arm/boot/dts/overlays/README b/arch/arm/boot/dts/overlays/README
+index db278f48f..e14dccef0 100644
+--- a/arch/arm/boot/dts/overlays/README
++++ b/arch/arm/boot/dts/overlays/README
+@@ -4110,6 +4110,20 @@ Load:   dtoverlay=pcie-32bit-dma-pi5
+ Params: <None>
+ 
+ 
++Name:   pcie1-dma-pool-pi5
++Info:   Confine DMA from devices on the external PCIe x1 port to a reserved
++        256MB region at 0x40000000. The root complex's only inbound window
++        is that region, so device reads and writes anywhere else are
++        dropped. Linux allocates the devices' DMA buffers from the region
++        and bounces streaming DMA through it, so drivers work unchanged, at
++        the cost of a copy per transfer. Not an IOMMU: all devices on the
++        port share the region, and peer-to-peer traffic below the port is
++        not filtered. Needs CONFIG_DMA_RESTRICTED_POOL. Do not combine with
++        pcie-32bit-dma-pi5 or pcie1-iommu-pi5.
++Load:   dtoverlay=pcie1-dma-pool-pi5
++Params: <None>
++
++
+ Name:   pcie1-iommu-pi5
+ Info:   Translate all DMA from devices on the external PCIe x1 port through
+         IOMMU2, so they can reach only memory mapped for DMA in that IOMMU's
+diff --git a/arch/arm/boot/dts/overlays/pcie1-dma-pool-pi5-overlay.dts b/arch/arm/boot/dts/overlays/pcie1-dma-pool-pi5-overlay.dts
+new file mode 100644
+index 000000000..f0e9a29fe
+--- /dev/null
++++ b/arch/arm/boot/dts/overlays/pcie1-dma-pool-pi5-overlay.dts
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * pcie1-dma-pool-pi5: confine DMA from the external PCIe x1 port (pcie1) to
++ * a 256 MB restricted DMA pool at 0x40000000.
++ *
++ * The root complex's only inbound window is the pool, 1:1, so the RC drops
++ * device DMA anywhere else. Linux allocates coherent buffers from the pool
++ * and bounces streaming DMA through it (swiotlb), so drivers work unchanged.
++ * Needs CONFIG_DMA_RESTRICTED_POOL=y. Replaces dtoverlay=pcie-32bit-dma.
++ */
++/dts-v1/;
++/plugin/;
++
++/ {
++	compatible = "brcm,bcm2712";
++
++	fragment@0 {
++		target-path = "/reserved-memory";
++		__overlay__ {
++			pcie1_dma_pool: pcie1-dma-pool@40000000 {
++				compatible = "restricted-dma-pool";
++				reg = <0x0 0x40000000 0x0 0x10000000>;
++			};
++		};
++	};
++
++	fragment@1 {
++		target = <&pciex1>;
++		__overlay__ {
++			#address-cells = <3>;
++			#size-cells = <2>;
++			/* RC-internal MSI target: no inbound window for MIP1 */
++			msi-parent = <&pciex1>;
++			/* size and address must be a power of 2 and aligned */
++			dma-ranges = <0x02000000 0x0 0x40000000 0x0 0x40000000
++				      0x0 0x10000000>;
++			memory-region = <&pcie1_dma_pool>;
++		};
++	};
++};

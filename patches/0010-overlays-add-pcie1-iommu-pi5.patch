@@ -1,0 +1,167 @@
+Subject: [PATCH] overlays: add pcie1-iommu-pi5
+
+Put the external PCIe x1 port behind IOMMU2 on BCM2712D0. This confines
+endpoint DMA (MediaTek WiFi, a PCIe NIC, and so on) to memory mapped in
+IOMMU2's domain, instead of all of RAM.
+
+- iommu2: aperture at IOVA 0, which removes the pass-through window
+  below 40GB. HEVC and PISP-BE are IOMMU clients and keep working with
+  their 4GB of IOVA space. PCIe devices stay below 2GB because dma-ranges
+  caps their bus_dma_limit.
+- pciex1: inbound window PCIe 0-2GB -> AXI 0-2GB, so bus addresses are
+  IOVAs, ending at the 32-bit outbound window. Map every requester ID to
+  IOMMU2. Replacing dma-ranges drops the MIP1 window, so use the RC's
+  internal MSI decoder, whose writes never reach the IOMMU. The address
+  map is that of pcie-32bit-dma-pi5.
+- vfio parameter: disable HEVC and PISP-BE so the group only holds
+  devices VFIO can own, set brcm,isolated-msi on the RC, and shrink the
+  aperture to the 2GB window, since VFIO offers the whole aperture as
+  IOVA space.
+---
+ arch/arm/boot/dts/overlays/Makefile           |  1 +
+ arch/arm/boot/dts/overlays/README             | 18 ++++
+ .../dts/overlays/pcie1-iommu-pi5-overlay.dts  | 94 +++++++++++++++++++
+ 3 files changed, 113 insertions(+)
+ create mode 100644 arch/arm/boot/dts/overlays/pcie1-iommu-pi5-overlay.dts
+
+diff --git a/arch/arm/boot/dts/overlays/Makefile b/arch/arm/boot/dts/overlays/Makefile
+index c1b8633..06cc2c3 100644
+--- a/arch/arm/boot/dts/overlays/Makefile
++++ b/arch/arm/boot/dts/overlays/Makefile
+@@ -216,6 +216,7 @@ dtbo-$(CONFIG_ARCH_BCM2835) += \
+ 	pcf857x.dtbo \
+ 	pcie-32bit-dma.dtbo \
+ 	pcie-32bit-dma-pi5.dtbo \
++	pcie1-iommu-pi5.dtbo \
+ 	pciex1-compat-pi5.dtbo \
+ 	pibell.dtbo \
+ 	pifacedigital.dtbo \
+diff --git a/arch/arm/boot/dts/overlays/README b/arch/arm/boot/dts/overlays/README
+index eba94a4..db278f4 100644
+--- a/arch/arm/boot/dts/overlays/README
++++ b/arch/arm/boot/dts/overlays/README
+@@ -4110,6 +4110,24 @@ Load:   dtoverlay=pcie-32bit-dma-pi5
+ Params: <None>
+ 
+ 
++Name:   pcie1-iommu-pi5
++Info:   Translate all DMA from devices on the external PCIe x1 port through
++        IOMMU2, so they can reach only memory mapped for DMA in that IOMMU's
++        domain instead of all of RAM. BCM2712D0 only (Pi 5 D0, Pi 500); on
++        other revisions the devices fall back to untranslated DMA in a 2GB
++        window. All devices on the port share one IOMMU group with the HEVC
++        decoder and PISP-BE. Do not combine with pcie-32bit-dma-pi5.
++Load:   dtoverlay=pcie1-iommu-pi5,<param>
++Params: vfio                    Make the group usable by VFIO: disable the
++                                HEVC decoder and PISP-BE (the other IOMMU2
++                                clients), mark the port's MSIs as isolated
++                                per IOMMU group and limit the IOVA space to
++                                the port's 2GB window. VFIO also needs
++                                bcm2712_iommu.allow_noncoherent_vfio=1 on the
++                                kernel command line; DMA is not cache
++                                coherent.
++
++
+ Name:   pciex1-compat-pi5
+ Info:   Compatibility features for pciex1 on Pi 5.
+ Load:   dtoverlay=pciex1-compat-pi5,<param>=<val>
+diff --git a/arch/arm/boot/dts/overlays/pcie1-iommu-pi5-overlay.dts b/arch/arm/boot/dts/overlays/pcie1-iommu-pi5-overlay.dts
+new file mode 100644
+index 0000000..422cb01
+--- /dev/null
++++ b/arch/arm/boot/dts/overlays/pcie1-iommu-pi5-overlay.dts
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * pcie1-iommu-pi5-overlay.dts
++ *
++ * Translate all DMA from devices on the external PCIe x1 port (pciex1)
++ * through IOMMU2. Endpoints can then reach only memory mapped for DMA in
++ * the IOMMU2 domain, rather than all of RAM.
++ *
++ * BCM2712D0 only (Pi 5 D0 boards, Pi 500): on D0, inbound PCIe1 traffic
++ * passes through IOMMU2, which it shares with the HEVC decoder and PISP-BE.
++ * On other revisions the IOMMU driver refuses the PCIe devices and they fall
++ * back to untranslated DMA in a 2GB window, as with pcie-32bit-dma-pi5.
++ *
++ * The IOMMU has no requester IDs, so every device below pciex1 lands in one
++ * IOMMU group (with HEVC and PISP-BE, unless "vfio" disables them) and they
++ * can all reach each other's DMA buffers.
++ */
++
++/dts-v1/;
++/plugin/;
++
++/ {
++	compatible = "brcm,bcm2712";
++
++	/*
++	 * Put the aperture at IOVA 0: this removes the pass-through window
++	 * that otherwise lets every IOMMU2 master reach RAM below 40GB
++	 * untranslated. Keep its 4GB size for HEVC and PISP-BE; PCIe devices
++	 * stay below 2GB anyway, as dma-ranges caps their bus_dma_limit.
++	 */
++	fragment@0 {
++		target = <&iommu2>;
++		__overlay__ {
++			aperture-base = <0x0 0x0>;
++		};
++	};
++
++	fragment@1 {
++		target = <&pciex1>;
++		__overlay__ {
++			#address-cells = <3>;
++			#size-cells = <2>;
++			/*
++			 * Inbound PCIe 0-2GB -> AXI 0-2GB, which is the IOVA
++			 * space; it ends where the 32-bit outbound window
++			 * starts. Replacing dma-ranges drops the MIP1 window,
++			 * so use the RC's own MSI decoder: MSI writes are
++			 * intercepted in the RC and never reach the IOMMU.
++			 */
++			dma-ranges = <0x02000000 0x0 0x00000000 0x0 0x00000000
++				      0x0 0x80000000>;
++			msi-parent = <&pciex1>;
++			iommu-map = <0x0 &iommu2 0x0 0x10000>;
++		};
++	};
++
++	/*
++	 * VFIO: the group must hold only devices that VFIO can own, so drop
++	 * the other IOMMU2 masters, and let vfio_iommu_type1 accept the RC's
++	 * MSIs as isolated per group.
++	 */
++	fragment@2 {
++		target = <&hevc_dec>;
++		__dormant__ {
++			status = "disabled";
++		};
++	};
++
++	fragment@3 {
++		target = <&pisp_be>;
++		__dormant__ {
++			status = "disabled";
++		};
++	};
++
++	fragment@4 {
++		target = <&pciex1>;
++		__dormant__ {
++			brcm,isolated-msi;
++		};
++	};
++
++	/* VFIO offers the whole aperture as IOVA space: match the window */
++	fragment@5 {
++		target = <&iommu2>;
++		__dormant__ {
++			aperture-size = <0x0 0x80000000>;
++		};
++	};
++
++	__overrides__ {
++		vfio = <0>, "+2+3+4+5";
++	};
++};

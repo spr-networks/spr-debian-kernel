@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 
-KERNEL_REF="${KERNEL_REF:-6cdfebf898a15e104d702ee769bb1bdde402a6a4}"
-EXPECTED_KERNEL_VERSION="${EXPECTED_KERNEL_VERSION:-6.18.66}"
+KERNEL_REF="${KERNEL_REF:-7b0090ac2e6ef164e94320a1a8e1617f542510f7}"
+EXPECTED_KERNEL_VERSION="${EXPECTED_KERNEL_VERSION:-6.18.67}"
 KERNEL_REPO="https://github.com/raspberrypi/linux.git"
 IMAGE_NAME="rpi-kernel-builder"
 SRC_VOLUME="${SRC_VOLUME:-kernel-src}"
@@ -34,6 +34,8 @@ if [ ! -d .git ]; then
 fi
 git fetch --depth=1 origin "${KERNEL_REF}"
 git reset --hard FETCH_HEAD
+# Drop files added by previously applied patches; ignored build output stays
+git clean -fdq
 actual_version=$(make kernelversion)
 echo "  Kernel version: ${actual_version}"
 test "${actual_version}" = "${EXPECTED_KERNEL_VERSION}"

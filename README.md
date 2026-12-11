@@ -1,6 +1,6 @@
 # spr-debian-kernel
 
-Raspberry Pi kernel builder for Raspbian Trixie (rpi-6.18.y, 6.18.66).
+Raspberry Pi kernel builder for Raspbian Trixie (rpi-6.18.y, 6.18.67).
 
 Cross-compiles the full kernel with the following enabled on top of `bcm2712_defconfig`:
 - ath12k (Qualcomm WiFi 7 / WiFi 6E)
@@ -10,6 +10,14 @@ Cross-compiles the full kernel with the following enabled on top of `bcm2712_def
 - Virtio (net, blk, scsi, fs, vsock, 9p)
 
 Includes mac80211/cfg80211 debugfs and the mt7996 fixed-rate TX status fix.
+
+Prototype, off by default: `dtoverlay=pcie1-dma-pool-pi5` (in place of
+`pcie-32bit-dma`) confines DMA from the external PCIe x1 port to a reserved
+256MB restricted DMA pool, enforced by the root complex's inbound window.
+Tested on a CM5 (D0) with MT7990 WiFi. The IOMMU overlay,
+`dtoverlay=pcie1-iommu-pi5`, is **not working**: on a CM5 (D0) that port's
+DMA bypasses IOMMU2, so do not use it. See
+[docs/pcie1-iommu.md](docs/pcie1-iommu.md).
 
 ## Build locally
 
@@ -31,8 +39,8 @@ release tag always builds the same kernel version.
 Push a tag to trigger the GitHub Actions workflow:
 
 ```bash
-git tag v6.18.66
-git push origin v6.18.66
+git tag v6.18.67
+git push origin v6.18.67
 ```
 
 ```
@@ -64,8 +72,8 @@ rebooting:
 
 ```bash
 sudo dpkg -i linux-image-*.deb linux-headers-*.deb
-cmp /boot/vmlinuz-6.18.66-spr-rpi-2712 /boot/firmware/kernel_2712.img
-cmp /boot/initrd.img-6.18.66-spr-rpi-2712 /boot/firmware/initramfs_2712
+cmp /boot/vmlinuz-6.18.67-spr-rpi-2712 /boot/firmware/kernel_2712.img
+cmp /boot/initrd.img-6.18.67-spr-rpi-2712 /boot/firmware/initramfs_2712
 sudo reboot
 ```
 
