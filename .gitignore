@@ -2,3 +2,6 @@ linux/
 output/
 *.sparseimage
 r8125/
+firmware/mt7990-probe/target/
+firmware/mt7990-wm/target/
+firmware/mt7990-full/target/

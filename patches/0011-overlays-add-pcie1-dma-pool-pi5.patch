@@ -1,19 +1,22 @@
 Subject: [PATCH] overlays: add pcie1-dma-pool-pi5
 
-Confine DMA from the external PCIe x1 port to a 256MB restricted DMA
-pool at 0x40000000, for BCM2712 boards where no IOMMU sits in that
-port's DMA path (tested on a CM5 D0: IOMMUs 1-6 do not see it).
+Confine DMA from the external PCIe x1 port to a 128MB region at
+0x40000000, for BCM2712 boards where no IOMMU sits in that port's DMA
+path (tested on a CM5 D0: IOMMUs 1-6 do not see it).
 
-- reserved-memory: a restricted-dma-pool node. Linux allocates coherent
-  buffers for every device below the port from it and bounces streaming
-  DMA through it (swiotlb), so drivers need no changes.
-- pciex1: the only inbound window is the pool, 1:1, so the root complex
+- reserved-memory: a 64MB restricted-dma-pool node. Linux allocates
+  coherent buffers for every device below the port from it and bounces
+  streaming DMA through it (swiotlb), so drivers need no changes.
+- reserved-memory: a 64MB dma-heap-carveout node, /dev/dma_heap/
+  pcie1-user-dma, for a userspace driver's DMA memory.
+- pciex1: the only inbound window is the region, 1:1, so the root complex
   drops device DMA to any other address; BCM2712 suppresses the error
   replies, so dropped writes vanish and reads return all-ones. MSIs use
   the RC's internal decoder, as in pcie-32bit-dma-pi5, so no window is
   opened for MIP1.
 
-Needs CONFIG_DMA_RESTRICTED_POOL=y. This is not an IOMMU: all devices on
+Needs CONFIG_DMA_RESTRICTED_POOL=y; the heap needs
+CONFIG_SPR_DMABUF_HEAPS_CARVEOUT=y. This is not an IOMMU: all devices on
 the port share the pool, and peer-to-peer traffic below the port is not
 filtered.
 ---
@@ -33,20 +36,22 @@ diff --git a/arch/arm/boot/dts/overlays/README b/arch/arm/boot/dts/overlays/READ
 index 4da1a2f072..d72d5992f5 100644
 --- a/arch/arm/boot/dts/overlays/README
 +++ b/arch/arm/boot/dts/overlays/README
-@@ -4146,6 +4146,20 @@ Load:   dtoverlay=pcie-32bit-dma-pi5
+@@ -4146,6 +4146,22 @@ Load:   dtoverlay=pcie-32bit-dma-pi5
  Params: <None>
  
  
 +Name:   pcie1-dma-pool-pi5
 +Info:   Confine DMA from devices on the external PCIe x1 port to a reserved
-+        256MB region at 0x40000000. The root complex's only inbound window
++        128MB region at 0x40000000. The root complex's only inbound window
 +        is that region, so device reads and writes anywhere else are
 +        dropped. Linux allocates the devices' DMA buffers from the region
 +        and bounces streaming DMA through it, so drivers work unchanged, at
 +        the cost of a copy per transfer. Not an IOMMU: all devices on the
 +        port share the region, and peer-to-peer traffic below the port is
-+        not filtered. Needs CONFIG_DMA_RESTRICTED_POOL. Do not combine with
-+        pcie-32bit-dma-pi5.
++        not filtered. The top half is /dev/dma_heap/pcie1-user-dma, for a
++        userspace driver (CONFIG_SPR_DMABUF_HEAPS_CARVEOUT). Needs
++        CONFIG_DMA_RESTRICTED_POOL and dtparam=pciex1. Use in place of
++        pcie-32bit-dma-pi5: both set the port's inbound window.
 +Load:   dtoverlay=pcie1-dma-pool-pi5
 +Params: <None>
 +
@@ -59,13 +64,14 @@ new file mode 100644
 index 0000000000..f0e9a29fee
 --- /dev/null
 +++ b/arch/arm/boot/dts/overlays/pcie1-dma-pool-pi5-overlay.dts
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,45 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * pcie1-dma-pool-pi5: confine DMA from the external PCIe x1 port (pcie1) to
-+ * a 256 MB restricted DMA pool at 0x40000000.
++ * 128 MB at 0x40000000: a 64 MB restricted DMA pool and a 64 MB carveout
++ * heap (/dev/dma_heap/pcie1-user-dma) for a userspace driver.
 + *
-+ * The root complex's only inbound window is the pool, 1:1, so the RC drops
++ * The root complex's only inbound window is that region, 1:1, so the RC drops
 + * device DMA anywhere else. Linux allocates coherent buffers from the pool
 + * and bounces streaming DMA through it (swiotlb), so drivers work unchanged.
 + * Needs CONFIG_DMA_RESTRICTED_POOL=y. Replaces dtoverlay=pcie-32bit-dma.
@@ -81,7 +87,11 @@ index 0000000000..f0e9a29fee
 +		__overlay__ {
 +			pcie1_dma_pool: pcie1-dma-pool@40000000 {
 +				compatible = "restricted-dma-pool";
-+				reg = <0x0 0x40000000 0x0 0x10000000>;
++				reg = <0x0 0x40000000 0x0 0x04000000>;
++			};
++			pcie1-user-dma@44000000 {
++				compatible = "dma-heap-carveout";
++				reg = <0x0 0x44000000 0x0 0x04000000>;
 +			};
 +		};
 +	};
@@ -95,7 +105,7 @@ index 0000000000..f0e9a29fee
 +			msi-parent = <&pciex1>;
 +			/* size and address must be a power of 2 and aligned */
 +			dma-ranges = <0x02000000 0x0 0x40000000 0x0 0x40000000
-+				      0x0 0x10000000>;
++				      0x0 0x08000000>;
 +			memory-region = <&pcie1_dma_pool>;
 +		};
 +	};

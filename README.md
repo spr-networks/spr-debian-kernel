@@ -13,7 +13,9 @@ Includes mac80211/cfg80211 debugfs and the mt7996 fixed-rate TX status fix.
 
 Prototype, off by default: `dtoverlay=pcie1-dma-pool-pi5` (in place of
 `pcie-32bit-dma`) confines DMA from the external PCIe x1 port to a reserved
-256MB restricted DMA pool, enforced by the root complex's inbound window.
+128MB region (a 64MB restricted DMA pool and a 64MB dma-buf heap,
+`/dev/dma_heap/pcie1-user-dma`, for a userspace driver), enforced by the root
+complex's inbound window.
 Tested on a CM5 (D0) with MT7990 WiFi. The BCM2712 IOMMU patches and their
 write-up are on the `pi-iommu-pcie-isolation` branch; they do not isolate that
 port on a CM5 (D0) and are not part of this build.
