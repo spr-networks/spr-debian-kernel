@@ -1,0 +1,135 @@
+Subject: [PATCH] overlays: add rp1-dma-pool-pi5
+
+Confine DMA from RP1 to a 64MB restricted DMA pool at 0x50000000. In
+the stock tree pcie2 maps all of RAM for RP1.
+
+- reserved-memory: a restricted-dma-pool node.
+- pcie2: the RAM inbound window is the pool, 1:1 onto 0x1050000000;
+  the windows onto RP1's registers and the MSI controller are kept.
+- rp1: dma-ranges narrowed to match.
+- Ethernet, both USB controllers and the DMA engine name the pool in
+  memory-region. RP1's children are platform devices and do not inherit
+  it from pcie2; CSI, DSI, DPI and SDIO are left out and lose DMA.
+
+Needs CONFIG_DMA_RESTRICTED_POOL=y and RAM at 0x50000000 (2GB or more).
+---
+diff --git a/arch/arm/boot/dts/overlays/Makefile b/arch/arm/boot/dts/overlays/Makefile
+index 00eb4b3..25db332 100644
+--- a/arch/arm/boot/dts/overlays/Makefile
++++ b/arch/arm/boot/dts/overlays/Makefile
+@@ -257,6 +257,7 @@ dtbo-$(CONFIG_ARCH_BCM2835) += \
+ 	ramoops-pi5.dtbo \
+ 	rootmaster.dtbo \
+ 	rotary-encoder.dtbo \
++	rp1-dma-pool-pi5.dtbo \
+ 	rp1-pio-uart.dtbo \
+ 	rpi-backlight.dtbo \
+ 	rpi-codeczero.dtbo \
+diff --git a/arch/arm/boot/dts/overlays/README b/arch/arm/boot/dts/overlays/README
+index ecfd074..ba69f24 100644
+--- a/arch/arm/boot/dts/overlays/README
++++ b/arch/arm/boot/dts/overlays/README
+@@ -4739,6 +4739,17 @@ Params: pin_a                   GPIO connected to rotary encoder channel A
+                                 common) and "binary".
+ 
+ 
++Name:   rp1-dma-pool-pi5
++Info:   Confine DMA from RP1 to a reserved 64MB region at 0x50000000. The
++        PCIe link's only inbound window onto RAM is that region, so RP1
++        reads and writes anywhere else are dropped. Ethernet, both USB
++        controllers and the DMA engine bounce their DMA through it. Other
++        RP1 peripherals that do DMA (CSI, DSI, DPI, SDIO) are not covered
++        and lose DMA. Needs CONFIG_DMA_RESTRICTED_POOL and 2GB or more RAM.
++Load:   dtoverlay=rp1-dma-pool-pi5
++Params: <None>
++
++
+ Name:   rp1-pio-uart
+ Info:   Configures a software UART implemented using the RP1 PIO block, with
+         DMA moving data and a PIO interrupt used for break detection. Only
+diff --git a/arch/arm/boot/dts/overlays/rp1-dma-pool-pi5-overlay.dts b/arch/arm/boot/dts/overlays/rp1-dma-pool-pi5-overlay.dts
+new file mode 100644
+index 0000000..0f20623
+--- /dev/null
++++ b/arch/arm/boot/dts/overlays/rp1-dma-pool-pi5-overlay.dts
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * rp1-dma-pool-pi5: confine DMA from RP1 to a 64 MB restricted DMA pool at
++ * 0x50000000.
++ *
++ * pcie2's RAM window is narrowed to the pool; the windows onto RP1's
++ * registers and the MSI controller are unchanged. RP1's peripherals are
++ * platform devices, so each one that does DMA names the pool itself.
++ */
++/dts-v1/;
++/plugin/;
++
++/ {
++	compatible = "brcm,bcm2712";
++
++	fragment@0 {
++		target-path = "/reserved-memory";
++		__overlay__ {
++			rp1_dma_pool: rp1-dma-pool@50000000 {
++				compatible = "restricted-dma-pool";
++				reg = <0x0 0x50000000 0x0 0x04000000>;
++			};
++		};
++	};
++
++	fragment@1 {
++		target = <&pcie2>;
++		__overlay__ {
++			#address-cells = <3>;
++			#size-cells = <2>;
++			dma-ranges = <0x02000000 0x00 0x00000000 0x1f 0x00000000
++				      0x00 0x00400000>,
++				     <0x43000000 0x10 0x50000000 0x00 0x50000000
++				      0x00 0x04000000>,
++				     <0x03000000 0xff 0xfffff000 0x10 0x00130000
++				      0x00 0x00001000>;
++			memory-region = <&rp1_dma_pool>;
++		};
++	};
++
++	fragment@2 {
++		target = <&rp1>;
++		__overlay__ {
++			dma-ranges = <0x10 0x50000000 0x43000000 0x10 0x50000000
++				      0x00 0x04000000>,
++				     <0xc0 0x40000000 0x02000000 0x00 0x00000000
++				      0x00 0x00410000>,
++				     <0x00 0x50000000 0x02000000 0x10 0x50000000
++				      0x00 0x04000000>;
++		};
++	};
++
++	fragment@3 {
++		target = <&rp1_eth>;
++		__overlay__ {
++			memory-region = <&rp1_dma_pool>;
++		};
++	};
++
++	fragment@4 {
++		target = <&rp1_usb0>;
++		__overlay__ {
++			memory-region = <&rp1_dma_pool>;
++		};
++	};
++
++	fragment@5 {
++		target = <&rp1_usb1>;
++		__overlay__ {
++			memory-region = <&rp1_dma_pool>;
++		};
++	};
++
++	fragment@6 {
++		target = <&rp1_dma>;
++		__overlay__ {
++			memory-region = <&rp1_dma_pool>;
++		};
++	};
++};
