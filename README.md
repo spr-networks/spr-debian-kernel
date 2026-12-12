@@ -17,6 +17,8 @@ Prototype, off by default: `dtoverlay=pcie1-dma-pool-pi5` (in place of
 `/dev/dma_heap/pcie1-user-dma`, for a userspace driver), enforced by the root
 complex's inbound window. `dtoverlay=rp1-dma-pool-pi5` does the same for
 RP1 with a 64MB pool at 0x50000000 (Ethernet, USB and the DMA engine).
+`uio_pci_generic` signals the device's MSI instead of INTx when it has one
+(`CONFIG_SPR_UIO_PCI_GENERIC_MSI`), for the userspace driver's interrupts.
 Tested on a CM5 (D0) with MT7990 WiFi. The BCM2712 IOMMU patches and their
 write-up are on the `pi-iommu-pcie-isolation` branch; they do not isolate that
 port on a CM5 (D0) and are not part of this build.
